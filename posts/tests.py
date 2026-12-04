@@ -1,7 +1,9 @@
 from unittest.mock import patch
 import uuid
+from django.conf import settings
+from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import connection
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from django.utils import timezone
@@ -13,7 +15,17 @@ from rest_framework.test import APITestCase
 
 from communities.models import CommunityMembership
 from interactions.models import Block
-from .models import Poll, PollOption, PollVote, Post, Community, PostVotes, User
+from .models import (
+    Attachment,
+    Comment,
+    Community,
+    Poll,
+    PollOption,
+    PollVote,
+    Post,
+    PostVotes,
+    User,
+)
 
 
 class PostCreateTest(APITestCase):
@@ -826,3 +838,277 @@ class PollTests(APITestCase):
         self.assertEqual(Poll.objects.count(), 0)
         self.assertEqual(PollOption.objects.count(), 0)
         self.assertEqual(PollVote.objects.count(), 0)
+
+
+@override_settings(
+    STORAGES={
+        **settings.STORAGES,
+        "default": {"BACKEND": "django.core.files.storage.InMemoryStorage"},
+    }
+)
+class PostEditDeleteTests(APITestCase):
+    """Covers `PATCH /posts/<id>/edit/` and `DELETE /posts/<id>/delete/`."""
+
+    @classmethod
+    def setUpTestData(cls) -> None:
+        cls.author = User.objects.create(
+            name="Author", username="author", email="author@example.com"
+        )
+        cls.other = User.objects.create(
+            name="Other", username="other", email="other@example.com"
+        )
+        cls.community = Community.objects.create(
+            name="General", visibility="public", private=False, creator=cls.author
+        )
+        cls.auth_headers = {"HTTP_AUTHORIZATION": "Bearer some-random-jwt"}
+
+    def setUp(self):
+        self.post = Post.objects.create(
+            title="Original title",
+            content="Original content",
+            author=self.author,
+            community=self.community,
+        )
+
+    def _as(self, mock_verify, user):
+        mock_verify.return_value = {"sub": user.user_id, "name": user.name}
+
+    def _edit(self, post_id, method="patch", **payload):
+        return getattr(self.client, method)(
+            reverse("edit-post", kwargs={"id": post_id}),
+            payload,
+            format="json",
+            **self.auth_headers,
+        )
+
+    def _delete(self, post_id):
+        return self.client.delete(
+            reverse("delete-post", kwargs={"id": post_id}), **self.auth_headers
+        )
+
+    @patch("chirp.verisafe_authentication.verify_verisafe_jwt")
+    def test_author_can_edit_title_and_content(self, mock_verify):
+        self._as(mock_verify, self.author)
+        response = self._edit(self.post.id, title="New title", content="New body")
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.assertEqual(response.data["title"], "New title")
+        self.assertEqual(response.data["content"], "New body")
+        self.assertIsNotNone(response.data["edited_at"])
+        # Responds with the full post shape, like the other post endpoints.
+        self.assertEqual(response.data["id"], self.post.id)
+        self.assertIn("community", response.data)
+        self.post.refresh_from_db()
+        self.assertEqual(self.post.title, "New title")
+        self.assertIsNotNone(self.post.edited_at)
+
+    @patch("chirp.verisafe_authentication.verify_verisafe_jwt")
+    def test_partial_edit_keeps_other_field(self, mock_verify):
+        self._as(mock_verify, self.author)
+        response = self._edit(self.post.id, content="Only the body changed")
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.post.refresh_from_db()
+        self.assertEqual(self.post.title, "Original title")
+        self.assertEqual(self.post.content, "Only the body changed")
+
+    @patch("chirp.verisafe_authentication.verify_verisafe_jwt")
+    def test_put_is_treated_as_partial(self, mock_verify):
+        self._as(mock_verify, self.author)
+        response = self._edit(self.post.id, method="put", title="Put title")
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.post.refresh_from_db()
+        self.assertEqual(self.post.title, "Put title")
+        self.assertEqual(self.post.content, "Original content")
+
+    @patch("chirp.verisafe_authentication.verify_verisafe_jwt")
+    def test_unchanged_edit_does_not_mark_post_edited(self, mock_verify):
+        self._as(mock_verify, self.author)
+        response = self._edit(
+            self.post.id, title="Original title", content="Original content"
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.assertIsNone(response.data["edited_at"])
+
+    @patch("chirp.verisafe_authentication.verify_verisafe_jwt")
+    def test_non_author_cannot_edit(self, mock_verify):
+        self._as(mock_verify, self.other)
+        response = self._edit(self.post.id, title="Hijacked")
+
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        self.post.refresh_from_db()
+        self.assertEqual(self.post.title, "Original title")
+        self.assertIsNone(self.post.edited_at)
+
+    @patch("chirp.verisafe_authentication.verify_verisafe_jwt")
+    def test_edit_missing_post_returns_404(self, mock_verify):
+        self._as(mock_verify, self.author)
+        response = self._edit(self.post.id + 999, title="Nope")
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+    @patch("chirp.verisafe_authentication.verify_verisafe_jwt")
+    def test_edit_ignores_author_and_community(self, mock_verify):
+        other_community = Community.objects.create(
+            name="Elsewhere", visibility="public", private=False, creator=self.other
+        )
+        self._as(mock_verify, self.author)
+        response = self._edit(
+            self.post.id,
+            title="Moved?",
+            author_id=str(self.other.user_id),
+            community_id=other_community.id,
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.post.refresh_from_db()
+        self.assertEqual(self.post.author_id, self.author.user_id)
+        self.assertEqual(self.post.community_id, self.community.id)
+
+    @patch("chirp.verisafe_authentication.verify_verisafe_jwt")
+    def test_edit_cannot_empty_a_text_only_post(self, mock_verify):
+        self._as(mock_verify, self.author)
+        response = self._edit(self.post.id, title="  ", content="")
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.post.refresh_from_db()
+        self.assertEqual(self.post.title, "Original title")
+
+    @patch("chirp.verisafe_authentication.verify_verisafe_jwt")
+    def test_poll_post_text_can_be_cleared(self, mock_verify):
+        poll = Poll.objects.create(post=self.post, question="Which unit first?")
+        PollOption.objects.create(poll=poll, text="A", position=0)
+        PollOption.objects.create(poll=poll, text="B", position=1)
+        self._as(mock_verify, self.author)
+        response = self._edit(self.post.id, title="", content="")
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.assertEqual(response.data["poll"]["question"], "Which unit first?")
+        self.assertTrue(Poll.objects.filter(id=poll.id).exists())
+
+    @patch("chirp.verisafe_authentication.verify_verisafe_jwt")
+    def test_edit_keeps_attachments(self, mock_verify):
+        attachment = Attachment.objects.create(
+            post=self.post,
+            file=SimpleUploadedFile("photo.jpg", b"jpeg", content_type="image/jpeg"),
+        )
+        self._as(mock_verify, self.author)
+        response = self._edit(self.post.id, title="", content="")
+
+        # An attachment alone is enough to keep the post valid.
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.assertTrue(Attachment.objects.filter(id=attachment.id).exists())
+        self.assertEqual(len(response.data["attachments"]), 1)
+
+    @patch("chirp.verisafe_authentication.verify_verisafe_jwt")
+    def test_null_text_is_treated_as_empty(self, mock_verify):
+        self._as(mock_verify, self.author)
+        response = self._edit(self.post.id, content=None)
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.post.refresh_from_db()
+        self.assertEqual(self.post.content, "")
+        self.assertEqual(self.post.title, "Original title")
+
+    @patch("chirp.verisafe_authentication.verify_verisafe_jwt")
+    def test_stored_null_vs_empty_is_not_an_edit(self, mock_verify):
+        Post.objects.filter(id=self.post.id).update(content=None)
+        self._as(mock_verify, self.author)
+        response = self._edit(self.post.id, title="Original title", content="")
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.assertIsNone(response.data["edited_at"])
+        self.post.refresh_from_db()
+        self.assertIsNone(self.post.edited_at)
+
+    @patch("chirp.verisafe_authentication.verify_verisafe_jwt")
+    def test_banned_author_cannot_edit_but_can_delete(self, mock_verify):
+        CommunityMembership.objects.update_or_create(
+            community=self.community,
+            user=self.author,
+            defaults={"role": "member", "banned": True},
+        )
+        self._as(mock_verify, self.author)
+
+        response = self._edit(self.post.id, title="Rewritten after ban")
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        self.post.refresh_from_db()
+        self.assertEqual(self.post.title, "Original title")
+
+        response = self._delete(self.post.id)
+        self.assertEqual(response.status_code, status.HTTP_204_NO_CONTENT)
+
+    @patch("chirp.verisafe_authentication.verify_verisafe_jwt")
+    def test_edit_response_queries_do_not_grow_with_comments(self, mock_verify):
+        self._as(mock_verify, self.author)
+
+        def edit_queries(n_comments, title):
+            for i in range(n_comments):
+                parent = Comment.objects.create(
+                    post=self.post, author=self.other, content=f"c{i}"
+                )
+                Comment.objects.create(
+                    post=self.post,
+                    author=self.author,
+                    parent=parent,
+                    content=f"reply {i}",
+                )
+            with CaptureQueriesContext(connection) as ctx:
+                response = self._edit(self.post.id, title=title)
+            self.assertEqual(response.status_code, status.HTTP_200_OK)
+            return len(ctx.captured_queries)
+
+        few = edit_queries(1, "First edit")
+        many = edit_queries(9, "Second edit")
+        self.assertEqual(few, many)
+
+    @patch("chirp.verisafe_authentication.verify_verisafe_jwt")
+    def test_author_can_add_attachment(self, mock_verify):
+        self._as(mock_verify, self.author)
+        response = self.client.post(
+            reverse("post-attachment-create"),
+            {
+                "post": self.post.id,
+                "file": SimpleUploadedFile(
+                    "photo.jpg", b"jpeg", content_type="image/jpeg"
+                ),
+            },
+            format="multipart",
+            **self.auth_headers,
+        )
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        self.assertEqual(self.post.attachments.count(), 1)
+
+    @patch("chirp.verisafe_authentication.verify_verisafe_jwt")
+    def test_non_author_cannot_add_attachment(self, mock_verify):
+        self._as(mock_verify, self.other)
+        response = self.client.post(
+            reverse("post-attachment-create"),
+            {
+                "post": self.post.id,
+                "file": SimpleUploadedFile(
+                    "photo.jpg", b"jpeg", content_type="image/jpeg"
+                ),
+            },
+            format="multipart",
+            **self.auth_headers,
+        )
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(self.post.attachments.count(), 0)
+
+    @patch("chirp.verisafe_authentication.verify_verisafe_jwt")
+    def test_author_can_delete_post(self, mock_verify):
+        self._as(mock_verify, self.author)
+        response = self._delete(self.post.id)
+
+        self.assertEqual(response.status_code, status.HTTP_204_NO_CONTENT)
+        self.assertFalse(Post.objects.filter(id=self.post.id).exists())
+
+    @patch("chirp.verisafe_authentication.verify_verisafe_jwt")
+    def test_non_author_cannot_delete_post(self, mock_verify):
+        self._as(mock_verify, self.other)
+        response = self._delete(self.post.id)
+
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertTrue(Post.objects.filter(id=self.post.id).exists())

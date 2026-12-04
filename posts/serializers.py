@@ -261,6 +261,7 @@ class PostSerializer(serializers.ModelSerializer):
             "poll",
             "created_at",
             "updated_at",
+            "edited_at",
         ]
         read_only_fields = [
             "upvotes",
@@ -269,6 +270,7 @@ class PostSerializer(serializers.ModelSerializer):
             "comments",
             "created_at",
             "updated_at",
+            "edited_at",
         ]
 
     def validate(self, attrs):
@@ -317,6 +319,59 @@ class PostSerializer(serializers.ModelSerializer):
             else:
                 Attachment.objects.create(post=instance, **attachment_data)
 
+        return instance
+
+
+class PostEditSerializer(serializers.ModelSerializer):
+    """
+    Body of `PATCH /posts/<id>/edit/`: only the author-facing text is
+    editable. Community, author, attachments and the poll are fixed once a
+    post exists, so they are deliberately not accepted here.
+    """
+
+    # Both columns are nullable and the read API returns them as null, so a
+    # client echoing a post back may send null; it means "empty".
+    title = serializers.CharField(required=False, allow_blank=True, allow_null=True)
+    content = serializers.CharField(
+        required=False, allow_blank=True, allow_null=True
+    )
+
+    class Meta:
+        model = Post
+        fields = ["title", "content"]
+
+    def validate_title(self, value):
+        return value or ""
+
+    def validate_content(self, value):
+        return value or ""
+
+    def validate(self, attrs):
+        post = self.instance
+        title = attrs.get("title", post.title) or ""
+        content = attrs.get("content", post.content) or ""
+        has_text = bool(title.strip() or content.strip())
+        has_poll = Poll.objects.filter(post=post).exists()
+        has_attachments = post.attachments.exists()
+        if not (has_text or has_poll or has_attachments):
+            raise serializers.ValidationError(
+                "A post needs a title, content, an attachment, or a poll."
+            )
+        return attrs
+
+    def update(self, instance, validated_data):
+        # A stored NULL and an incoming "" are both empty: not a change.
+        changed = [
+            field
+            for field, value in validated_data.items()
+            if (getattr(instance, field) or "") != value
+        ]
+        if not changed:
+            return instance
+        for field in changed:
+            setattr(instance, field, validated_data[field])
+        instance.edited_at = timezone.now()
+        instance.save(update_fields=[*changed, "edited_at", "updated_at"])
         return instance
 
 

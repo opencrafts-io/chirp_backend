@@ -3,7 +3,7 @@ from django.db import transaction
 from django.db.models import Max, Q, QuerySet
 from django.utils import timezone
 from rest_framework import status
-from rest_framework.exceptions import PermissionDenied
+from rest_framework.exceptions import NotFound, PermissionDenied
 from rest_framework.fields import ValidationError
 from rest_framework.generics import (
     CreateAPIView,
@@ -12,6 +12,7 @@ from rest_framework.generics import (
     ListAPIView,
     ListCreateAPIView,
     RetrieveAPIView,
+    UpdateAPIView,
 )
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -33,6 +34,7 @@ from posts.serializers import (
     PollSerializer,
     PollVoteRequestSerializer,
     PollVoterSerializer,
+    PostEditSerializer,
     PostSerializer,
     PostViewSerializer,
     PostVoteSerializer,
@@ -139,7 +141,16 @@ class PostCreateView(CreateAPIView):
 
 
 class PostAttachmentCreateView(CreateAPIView):
+    """Adds an attachment to one of the requesting user's own posts."""
+
     serializer_class = AttachmentSerializer
+
+    def perform_create(self, serializer):
+        user = get_request_user(self.request)
+        post = serializer.validated_data["post"]
+        if post.author_id != user.user_id:
+            raise PermissionDenied("You can only add attachments to your own posts.")
+        serializer.save()
 
 
 class ListPostAttachmentsView(ListAPIView):
@@ -288,6 +299,60 @@ class DestroyPostView(DestroyAPIView):
         if instance.author != user:
             raise PermissionDenied("You can only delete your own posts.")
         instance.delete()
+
+
+class EditPostView(UpdateAPIView):
+    """
+    Edits a post's title and/or content. Only the author may edit, and only
+    the text: community, attachments and the poll stay as created. Both PUT
+    and PATCH are partial, so a client can send just the field it changed.
+    Responds with the full post, shaped like every other post endpoint.
+    """
+
+    serializer_class = PostEditSerializer
+    queryset = Post.objects.all()
+    lookup_field = "id"
+
+    def update(self, request, *args, **kwargs):
+        user = get_request_user(request)
+
+        # Lock the row so concurrent edits validate against committed text:
+        # otherwise one clearing the title and another clearing the content
+        # could each pass and together leave the post empty.
+        with transaction.atomic():
+            try:
+                post = Post.objects.select_for_update().get(id=kwargs["id"])
+            except Post.DoesNotExist:
+                raise NotFound(f"Post with id {kwargs['id']} does not exist")
+            if post.author_id != user.user_id:
+                raise PermissionDenied("You can only edit your own posts.")
+            # Banned authors may still delete their posts, but not rewrite them.
+            if CommunityMembership.objects.filter(
+                community_id=post.community_id, user=user, banned=True
+            ).exists():
+                raise PermissionDenied("You are banned from this community.")
+
+            serializer = self.get_serializer(post, data=request.data, partial=True)
+            serializer.is_valid(raise_exception=True)
+            serializer.save()
+
+        post = (
+            Post.objects.with_polls(user.user_id)
+            .select_related("author", "community")
+            # CommentSerializer nests replies three levels deep.
+            .prefetch_related(
+                "attachments",
+                "comments__author",
+                "comments__replies__author",
+                "comments__replies__replies__author",
+                "comments__replies__replies__replies__author",
+            )
+            .get(id=post.id)
+        )
+        return Response(
+            PostSerializer(post, context=self.get_serializer_context()).data,
+            status=status.HTTP_200_OK,
+        )
 
 
 class PostSearchView(ListAPIView):
