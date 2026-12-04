@@ -271,6 +271,21 @@ class PostSerializer(serializers.ModelSerializer):
             "updated_at",
         ]
 
+    def validate(self, attrs):
+        """
+        A new post needs a title, some content, or a poll. A poll-only post
+        (no title or content) is how standalone polls are created.
+        """
+        if self.instance is None:
+            has_text = any(
+                (attrs.get(field) or "").strip() for field in ("title", "content")
+            )
+            if not has_text and not attrs.get("poll"):
+                raise serializers.ValidationError(
+                    "A post needs a title, content, or a poll."
+                )
+        return attrs
+
     def create(self, validated_data):
         attachments_data = validated_data.pop("attachments", [])
         poll_data = validated_data.pop("poll", None)

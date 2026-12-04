@@ -478,6 +478,28 @@ class PollTests(APITestCase):
         self.assertIsNone(response.data["poll"])
 
     @patch("chirp.verisafe_authentication.verify_verisafe_jwt")
+    def test_create_poll_only_post(self, mock_verify):
+        self._as(mock_verify, self.author)
+        response = self._create_post(
+            poll={
+                "question": "Which unit first?",
+                "options": [{"text": "Calculus"}, {"text": "Databases"}],
+            },
+            title="",
+            content="",
+        )
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        self.assertEqual(response.data["poll"]["question"], "Which unit first?")
+        self.assertEqual(response.data["poll"]["post"], response.data["id"])
+
+    @patch("chirp.verisafe_authentication.verify_verisafe_jwt")
+    def test_create_post_without_title_content_or_poll_is_rejected(self, mock_verify):
+        self._as(mock_verify, self.author)
+        response = self._create_post(title="  ", content="")
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(Post.objects.count(), 0)
+
+    @patch("chirp.verisafe_authentication.verify_verisafe_jwt")
     def test_create_post_poll_validation(self, mock_verify):
         self._as(mock_verify, self.author)
         base = {"question": "Which unit first?"}
