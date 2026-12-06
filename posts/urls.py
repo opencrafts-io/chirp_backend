@@ -5,6 +5,7 @@ from posts.views import (
     CommentListCreateView,
     CommentRetrieveView,
     DestroyPostView,
+    EditPostView,
     ListPostAttachmentsView,
     ListPostView,
     PostAttachmentCreateView,
@@ -69,6 +70,11 @@ urlpatterns = [
         "<int:id>/delete/",
         DestroyPostView.as_view(),
         name="delete-post",
+    ),
+    path(
+        "<int:id>/edit/",
+        EditPostView.as_view(),
+        name="edit-post",
     ),
     # Post view metrics
     path(

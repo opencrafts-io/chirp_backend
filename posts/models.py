@@ -89,6 +89,9 @@ class Post(models.Model):
     views_count = models.PositiveIntegerField(default=0)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
+    # Set only when the author edits the title or content. `updated_at`
+    # can't serve as the "edited" signal because any `save()` bumps it.
+    edited_at = models.DateTimeField(null=True, blank=True)
 
     objects = PostQuerySet.as_manager()
 
