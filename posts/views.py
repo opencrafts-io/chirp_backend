@@ -303,9 +303,10 @@ class DestroyPostView(DestroyAPIView):
 
 class EditPostView(UpdateAPIView):
     """
-    Edits a post's title and/or content. Only the author may edit, and only
-    the text: community, attachments and the poll stay as created. Both PUT
-    and PATCH are partial, so a client can send just the field it changed.
+    Edits a post's title and/or content, and its poll while nobody has voted
+    on it. Only the author may edit; community and attachments stay as
+    created. Both PUT and PATCH are partial, so a client can send just the
+    field it changed.
     Responds with the full post, shaped like every other post endpoint.
     """
 

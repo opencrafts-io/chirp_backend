@@ -322,12 +322,29 @@ class PostSerializer(serializers.ModelSerializer):
         return instance
 
 
+class PollEditSerializer(PollSerializer):
+    """
+    A full replacement for a poll nobody has voted on yet, validated like a
+    new poll. The one difference: an end time the client sends back
+    unchanged is kept even if it is now under five minutes away, so editing
+    the text of a nearly-finished poll doesn't force a new end time.
+    """
+
+    def validate_ends_at(self, value):
+        if value is not None and value == self.context.get("current_ends_at"):
+            return value
+        return super().validate_ends_at(value)
+
+
 class PostEditSerializer(serializers.ModelSerializer):
     """
-    Body of `PATCH /posts/<id>/edit/`: only the author-facing text is
-    editable. Community, author, attachments and the poll are fixed once a
-    post exists, so they are deliberately not accepted here.
+    Body of `PATCH /posts/<id>/edit/`. The author-facing text is editable,
+    and so is the poll, as a whole, until someone votes on it. Community,
+    author and attachments are fixed once a post exists, so they are
+    deliberately not accepted here.
     """
+
+    POLL_FIELDS = ("question", "allows_multiple", "is_anonymous", "ends_at")
 
     # Both columns are nullable and the read API returns them as null, so a
     # client echoing a post back may send null; it means "empty".
@@ -335,16 +352,37 @@ class PostEditSerializer(serializers.ModelSerializer):
     content = serializers.CharField(
         required=False, allow_blank=True, allow_null=True
     )
+    # Validated by PollEditSerializer in validate_poll rather than nested
+    # directly, so a partial edit of the post still requires a complete poll.
+    poll = serializers.DictField(required=False)
 
     class Meta:
         model = Post
-        fields = ["title", "content"]
+        fields = ["title", "content", "poll"]
 
     def validate_title(self, value):
         return value or ""
 
     def validate_content(self, value):
         return value or ""
+
+    def validate_poll(self, value):
+        # Lock the poll: the vote view locks the same row, so a vote can't
+        # land between this check and the update replacing the options.
+        poll = Poll.objects.select_for_update().filter(post=self.instance).first()
+        if poll is None:
+            raise serializers.ValidationError("This post has no poll to edit.")
+        if PollVote.objects.filter(poll=poll).exists():
+            raise serializers.ValidationError(
+                "This poll already has votes, so it can't be changed."
+            )
+        serializer = PollEditSerializer(
+            data=value, context={**self.context, "current_ends_at": poll.ends_at}
+        )
+        if not serializer.is_valid():
+            raise serializers.ValidationError(serializer.errors)
+        self._poll = poll
+        return serializer.validated_data
 
     def validate(self, attrs):
         post = self.instance
@@ -360,19 +398,56 @@ class PostEditSerializer(serializers.ModelSerializer):
         return attrs
 
     def update(self, instance, validated_data):
+        poll_data = validated_data.pop("poll", None)
         # A stored NULL and an incoming "" are both empty: not a change.
         changed = [
             field
             for field, value in validated_data.items()
             if (getattr(instance, field) or "") != value
         ]
-        if not changed:
+        poll_changed = poll_data is not None and self._apply_poll(poll_data)
+        if not changed and not poll_changed:
             return instance
         for field in changed:
             setattr(instance, field, validated_data[field])
         instance.edited_at = timezone.now()
         instance.save(update_fields=[*changed, "edited_at", "updated_at"])
         return instance
+
+    def _apply_poll(self, poll_data) -> bool:
+        """
+        Replace the locked poll's settings and options with `poll_data`.
+        Settings the client left out keep their current values. Returns
+        whether anything changed. Options are only rebuilt when their text
+        or order changed; with no votes, replacing them loses nothing.
+        """
+        poll = self._poll
+        settings = {
+            field: poll_data.get(field, getattr(poll, field))
+            for field in self.POLL_FIELDS
+        }
+        new_options = [option["text"] for option in poll_data["options"]]
+        old_options = list(poll.options.values_list("text", flat=True))
+
+        changed_settings = [
+            field for field, value in settings.items() if getattr(poll, field) != value
+        ]
+        options_changed = new_options != old_options
+        if not changed_settings and not options_changed:
+            return False
+
+        for field in changed_settings:
+            setattr(poll, field, settings[field])
+        poll.save(update_fields=[*changed_settings, "updated_at"])
+        if options_changed:
+            poll.options.all().delete()
+            PollOption.objects.bulk_create(
+                [
+                    PollOption(poll=poll, text=text, position=position)
+                    for position, text in enumerate(new_options)
+                ]
+            )
+        return True
 
 
 class PostViewSerializer(serializers.ModelSerializer):

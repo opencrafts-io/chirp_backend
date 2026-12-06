@@ -1112,3 +1112,152 @@ class PostEditDeleteTests(APITestCase):
 
         self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
         self.assertTrue(Post.objects.filter(id=self.post.id).exists())
+
+    def _add_poll(self, ends_at=None):
+        poll = Poll.objects.create(
+            post=self.post, question="Which unit first?", ends_at=ends_at
+        )
+        PollOption.objects.create(poll=poll, text="Maths", position=0)
+        PollOption.objects.create(poll=poll, text="Physics", position=1)
+        return poll
+
+    @staticmethod
+    def _poll_payload(**overrides):
+        payload = {
+            "question": "Which unit should we revise first?",
+            "allows_multiple": True,
+            "is_anonymous": True,
+            "ends_at": None,
+            "options": [{"text": "Physics"}, {"text": "Maths"}, {"text": "Chem"}],
+        }
+        payload.update(overrides)
+        return payload
+
+    @patch("chirp.verisafe_authentication.verify_verisafe_jwt")
+    def test_author_can_replace_unvoted_poll(self, mock_verify):
+        poll = self._add_poll()
+        self._as(mock_verify, self.author)
+        response = self._edit(self.post.id, poll=self._poll_payload())
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        data = response.data["poll"]
+        self.assertEqual(data["id"], poll.id)
+        self.assertEqual(data["question"], "Which unit should we revise first?")
+        self.assertTrue(data["allows_multiple"])
+        self.assertTrue(data["is_anonymous"])
+        self.assertEqual(
+            [o["text"] for o in data["options"]], ["Physics", "Maths", "Chem"]
+        )
+        self.assertEqual([o["position"] for o in data["options"]], [0, 1, 2])
+        self.assertIsNotNone(response.data["edited_at"])
+        # The text wasn't sent, so it is left alone.
+        self.post.refresh_from_db()
+        self.assertEqual(self.post.title, "Original title")
+
+    @patch("chirp.verisafe_authentication.verify_verisafe_jwt")
+    def test_poll_with_votes_cannot_be_edited(self, mock_verify):
+        poll = self._add_poll()
+        PollVote.objects.create(
+            poll=poll, option=poll.options.first(), user=self.other
+        )
+        self._as(mock_verify, self.author)
+        response = self._edit(
+            self.post.id, title="New title", poll=self._poll_payload()
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("poll", response.data)
+        poll.refresh_from_db()
+        self.assertEqual(poll.question, "Which unit first?")
+        self.assertEqual(poll.options.count(), 2)
+        # The whole edit is refused, text included.
+        self.post.refresh_from_db()
+        self.assertEqual(self.post.title, "Original title")
+
+    @patch("chirp.verisafe_authentication.verify_verisafe_jwt")
+    def test_text_edit_still_allowed_on_voted_poll(self, mock_verify):
+        poll = self._add_poll()
+        PollVote.objects.create(
+            poll=poll, option=poll.options.first(), user=self.other
+        )
+        self._as(mock_verify, self.author)
+        response = self._edit(self.post.id, title="New title")
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.assertEqual(PollVote.objects.filter(poll=poll).count(), 1)
+
+    @patch("chirp.verisafe_authentication.verify_verisafe_jwt")
+    def test_poll_edit_on_post_without_poll_is_rejected(self, mock_verify):
+        self._as(mock_verify, self.author)
+        response = self._edit(self.post.id, poll=self._poll_payload())
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertFalse(Poll.objects.filter(post=self.post).exists())
+
+    @patch("chirp.verisafe_authentication.verify_verisafe_jwt")
+    def test_poll_edit_is_validated_like_a_new_poll(self, mock_verify):
+        self._add_poll()
+        self._as(mock_verify, self.author)
+        for bad in (
+            {"question": "?"},
+            {"options": [{"text": "Only one"}]},
+            {"options": [{"text": "Same"}, {"text": "same"}]},
+            {"ends_at": (timezone.now() + timedelta(minutes=1)).isoformat()},
+        ):
+            with self.subTest(bad=bad):
+                response = self._edit(self.post.id, poll=self._poll_payload(**bad))
+                self.assertEqual(
+                    response.status_code, status.HTTP_400_BAD_REQUEST, response.data
+                )
+
+    @patch("chirp.verisafe_authentication.verify_verisafe_jwt")
+    def test_unchanged_end_time_is_kept_even_when_close(self, mock_verify):
+        ends_at = timezone.now() + timedelta(minutes=2)
+        self._add_poll(ends_at=ends_at)
+        self._as(mock_verify, self.author)
+        response = self._edit(
+            self.post.id, poll=self._poll_payload(ends_at=ends_at.isoformat())
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.assertEqual(Poll.objects.get(post=self.post).ends_at, ends_at)
+
+    @patch("chirp.verisafe_authentication.verify_verisafe_jwt")
+    def test_unchanged_poll_is_not_an_edit(self, mock_verify):
+        poll = self._add_poll()
+        option_ids = list(poll.options.values_list("id", flat=True))
+        self._as(mock_verify, self.author)
+        response = self._edit(
+            self.post.id,
+            poll={
+                "question": "Which unit first?",
+                "options": [{"text": "Maths"}, {"text": "Physics"}],
+            },
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.assertIsNone(response.data["edited_at"])
+        self.assertEqual(
+            list(poll.options.values_list("id", flat=True)), option_ids
+        )
+
+    @patch("chirp.verisafe_authentication.verify_verisafe_jwt")
+    def test_settings_only_change_keeps_options(self, mock_verify):
+        poll = self._add_poll()
+        option_ids = list(poll.options.values_list("id", flat=True))
+        self._as(mock_verify, self.author)
+        response = self._edit(
+            self.post.id,
+            poll={
+                "question": "Which unit first?",
+                "allows_multiple": True,
+                "options": [{"text": "Maths"}, {"text": "Physics"}],
+            },
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.assertTrue(response.data["poll"]["allows_multiple"])
+        self.assertIsNotNone(response.data["edited_at"])
+        self.assertEqual(
+            list(poll.options.values_list("id", flat=True)), option_ids
+        )
